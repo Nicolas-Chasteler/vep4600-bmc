@@ -13,6 +13,19 @@ MODULE_MAGIC = b"$MODULE$"
 CRAMFS_MAGIC = 0x28CD3D45
 LIB_PATH = "/usr/local/lib/libipmipdk.so.2.26.0"
 
+# SHA-256 of Dell's VEP4600-BMC-v2.30.ima as shipped in vep4600_ufw_4.3.zip
+# (zip SHA-256 437944884ad859e40c9994374ce3687cc507378981627094f428899e3a4be17c,
+# published on Dell's driver page HFPX5).
+STOCK_IMA_SHA256 = "12ee276625d343299d114ea835c766a0417d97ca4abcaecdc60f4a21f293c333"
+
+# FMH 1.8 header layout: byte +0x17 is the additive header checksum; bytes
+# +0x2e..+0x31 are the module load address. Every header in the stock image
+# balances to zero with +0x17. The original version of this script balanced
+# the root header through +0x31, which rewrote the top byte of the load
+# address (0x81 -> 0x56 for the default patch) and left +0x17 alone.
+FMH_HEADER_CHECKSUM = 0x17
+FMH_LEGACY_ROOT_BALANCE = 0x31
+
 
 def u16(buf, off):
     return struct.unpack_from("<H", buf, off)[0]
@@ -33,6 +46,34 @@ def parse_ladder(text, name):
     if any(v < 0 or v > 255 for v in vals):
         raise SystemExit(f"{name} values must fit in one byte")
     return bytes(vals)
+
+
+def validate_ladder(rise, decline, pwm, floor):
+    """Reject curves the firmware would run in a surprising or unsafe way.
+
+    Firmware semantics (GetPWMValue_Ladder): on a rising reading the band is
+    the first i with rise[i] > T, on a falling one the first i with
+    decline[i] >= T; both tables need a 255 terminator. pwm[0] is overwritten
+    at runtime with the platform floor.
+    """
+    errors = []
+    for name, table in (("--rise", rise), ("--decline", decline)):
+        if table[4] != 255:
+            errors.append(f"{name} must end in 255")
+        if any(table[i] >= table[i + 1] for i in range(4)):
+            errors.append(f"{name} must increase strictly")
+    if any(decline[i] >= rise[i] for i in range(4)):
+        errors.append("each --decline threshold must be below its --rise threshold")
+    if pwm[4] != 100:
+        errors.append("--pwm must end in 100")
+    if any(pwm[i] > pwm[i + 1] for i in range(4)):
+        errors.append("--pwm must not decrease")
+    if pwm[0] != floor:
+        errors.append(f"--pwm must start at the runtime floor ({floor}); the firmware overwrites it")
+    if any(v < floor or v > 100 for v in pwm):
+        errors.append(f"--pwm values must be within {floor}..100")
+    if errors:
+        raise SystemExit("invalid ladder: " + "; ".join(errors))
 
 
 def inode(buf, p):
@@ -175,19 +216,19 @@ def find_fmh_headers(image):
     return headers
 
 
-def rebalance_fmh_header(image, off, checksum_offset=0x31):
+def rebalance_fmh_header(image, off, checksum_offset=FMH_HEADER_CHECKSUM):
     image[off + checksum_offset] = 0
     image[off + checksum_offset] = (-sum(image[off : off + 64])) & 0xFF
     if sum(image[off : off + 64]) & 0xFF:
         raise SystemExit(f"FMH checksum did not balance at 0x{off:x}")
 
 
-def update_root_fmh(image, header, root_used_size):
+def update_root_fmh(image, header, root_used_size, checksum_offset=FMH_HEADER_CHECKSUM):
     payload = header["payload"]
     old = u32(image, header["off"] + 0x32)
     crc = zlib.crc32(image[payload : payload + root_used_size]) & 0xFFFFFFFF
     p32(image, header["off"] + 0x32, crc)
-    rebalance_fmh_header(image, header["off"])
+    rebalance_fmh_header(image, header["off"], checksum_offset)
     return old, crc
 
 
@@ -210,7 +251,7 @@ def update_image_yafu_crc(image, headers):
     # The type-2 ast2500e/YAFU checksum header uses byte +0x17 for its
     # additive header checksum. Yafuflash also excludes this byte from the
     # image-wide CRC.
-    rebalance_fmh_header(image, off, 0x17)
+    rebalance_fmh_header(image, off, FMH_HEADER_CHECKSUM)
     return h["name"], old, crc
 
 
@@ -258,6 +299,49 @@ def patch_library(lib, rise, decline, pwm):
     return bytes(data), results
 
 
+def verify_output(stock, image, headers, root_h, lib_path, new_lib, root_balance):
+    """Re-read the finished image and prove only the intended bytes changed."""
+    if len(image) != len(stock):
+        raise SystemExit("verify: image size changed")
+    for h in find_fmh_headers(image):
+        if sum(image[h["off"] : h["off"] + 64]) & 0xFF:
+            raise SystemExit(f"verify: FMH {h['name']} does not balance")
+
+    old_fs = Cramfs(bytearray(stock), root_h["payload"], root_h["size"])
+    new_fs = Cramfs(image, root_h["payload"], root_h["size"])
+    old_files = dict(old_fs.walk_dir())
+    new_files = dict(new_fs.walk_dir())
+    if old_files.keys() != new_files.keys():
+        raise SystemExit("verify: cramfs directory tree changed")
+    wanted = "/" + lib_path.strip("/")
+    node = new_files[wanted]
+    if new_fs.read_file(node) != new_lib:
+        raise SystemExit("verify: library in output is not the patched library")
+    crc_field = bytes(new_fs.buf[0x20:0x24])
+    new_fs.buf[0x20:0x24] = bytes(4)
+    if struct.pack("<I", zlib.crc32(new_fs.buf[: new_fs.size]) & 0xFFFFFFFF) != crc_field:
+        raise SystemExit("verify: cramfs CRC does not match")
+
+    # Everything outside the library's data extent and the checksum fields
+    # must be byte-identical to the input.
+    blocks = (node["size"] + 4095) // 4096
+    table = old_files[wanted]["offset"] << 2
+    old_ends = struct.unpack_from("<" + "I" * blocks, old_fs.buf, table)
+    base = root_h["payload"]
+    allowed = [(base + table, base + old_ends[-1]), (base + 0x20, base + 0x24)]
+    off = root_h["off"]
+    allowed += [(off + 0x32, off + 0x36), (off + root_balance, off + root_balance + 1)]
+    for h in headers:
+        if h["type"] == 2:
+            allowed += [(h["off"] + 0x32, h["off"] + 0x36), (h["off"] + 0x17, h["off"] + 0x18)]
+    if len(image) != len(stock):
+        raise SystemExit("verify: size mismatch")
+    changed = [i for i in range(len(image)) if image[i] != stock[i]]
+    for i in changed:
+        if not any(a <= i < b for a, b in allowed):
+            raise SystemExit(f"verify: unexpected change at 0x{i:x}")
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Patch Dell VEP4600 BMC .ima for Fan5 support and FSC ladder changes."
@@ -268,13 +352,34 @@ def main():
     ap.add_argument("--decline", default="27 32 37 43 255")
     ap.add_argument("--pwm", default="20 30 45 65 100")
     ap.add_argument("--library", default=LIB_PATH)
+    ap.add_argument(
+        "--legacy-root-checksum",
+        action="store_true",
+        help="balance the root FMH through byte +0x31 as the original script did "
+        "(alters the load address field); only for reproducing its output",
+    )
+    ap.add_argument(
+        "--allow-unknown-input",
+        action="store_true",
+        help="patch an input whose SHA-256 is not Dell's stock 2.30 image",
+    )
     args = ap.parse_args()
 
     rise = parse_ladder(args.rise, "--rise")
     decline = parse_ladder(args.decline, "--decline")
     pwm = parse_ladder(args.pwm, "--pwm")
+    validate_ladder(rise, decline, pwm, floor=20)
 
-    image = bytearray(args.input_ima.read_bytes())
+    if args.output.resolve() == args.input_ima.resolve():
+        raise SystemExit("output must not be the input file")
+    stock = args.input_ima.read_bytes()
+    in_sha = hashlib.sha256(stock).hexdigest()
+    if in_sha != STOCK_IMA_SHA256 and not args.allow_unknown_input:
+        raise SystemExit(
+            f"input sha256 {in_sha} is not Dell's stock 2.30 image; "
+            "pass --allow-unknown-input to patch it anyway"
+        )
+    image = bytearray(stock)
     headers = find_fmh_headers(image)
     root_headers = [h for h in headers if h["name"] == "root"]
     if len(root_headers) != 1:
@@ -290,9 +395,11 @@ def main():
     new_lib, patch_results = patch_library(old_lib, rise, decline, pwm)
     old_span, new_span, zlevel = fs.replace_file_same_size(node, new_lib)
     old_cramfs_crc, new_cramfs_crc = fs.update_crc()
-    old_root_crc, new_root_crc = update_root_fmh(image, root_h, fs.size)
+    root_balance = FMH_LEGACY_ROOT_BALANCE if args.legacy_root_checksum else FMH_HEADER_CHECKSUM
+    old_root_crc, new_root_crc = update_root_fmh(image, root_h, fs.size, root_balance)
     yafu_name, old_yafu_crc, new_yafu_crc = update_image_yafu_crc(image, headers)
 
+    verify_output(stock, image, headers, root_h, args.library, new_lib, root_balance)
     args.output.write_bytes(image)
 
     print(f"input:  {args.input_ima}")
