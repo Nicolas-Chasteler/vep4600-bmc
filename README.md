@@ -54,8 +54,11 @@ that Fan5 is reported and driven. Fan5 is not counted in failure detection in th
 
 Both modes write the ladder given by `--rise`, `--decline` and `--pwm`.
 
-Status: five-fan operation was verified on an Edge 3400 running stock 2.30 with the runtime IPMI
-command above. `--mode gates` reproduces the upstream image (see below).
+Status: a `--mode five-fan` image built with the example command below has run on an Edge 3400
+(Xeon D-2145NT, five fans fitted) since 2026-12-02. At a 27–28 °C inlet the five fans settle at
+about 10,400 RPM (35 %) where stock ran four at about 14,900 RPM; a 75-second 12-thread CPU load
+peaked at 52 °C. The CPU zone did not come into play in that test, so its behaviour above 60 °C
+is unverified. `--mode gates` reproduces the upstream image (see below) and was not flashed.
 
 ## Fan curve
 
