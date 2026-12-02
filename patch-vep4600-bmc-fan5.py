@@ -146,6 +146,14 @@ class Cramfs:
             start = end
         return bytes(out[: node["size"]])
 
+    @staticmethod
+    def _tuned(chunk):
+        for level in (9, 8, 7, 6):
+            for mem_level in (9, 8):
+                for strategy in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED):
+                    c = zlib.compressobj(level, zlib.DEFLATED, 15, mem_level, strategy)
+                    yield c.compress(chunk) + c.flush()
+
     def replace_file_same_size(self, node, data):
         if len(data) != node["size"]:
             raise SystemExit("replacement file size changed; cramfs inode update not implemented")
@@ -168,6 +176,14 @@ class Cramfs:
                 best = compressed
                 best_level = level
                 break
+        if best is None:
+            # Plain zlib levels did not fit. Pick the smallest stream per block
+            # from a few standard compressor settings; the result is ordinary
+            # deflate data, only the encoder's choices differ.
+            compressed = [min(self._tuned(chunk), key=len) for chunk in chunks]
+            if sum(len(c) for c in compressed) <= old_span:
+                best = compressed
+                best_level = "tuned"
         if best is None:
             raise SystemExit(
                 f"patched file compressed data does not fit: need > {old_span} bytes"
@@ -269,16 +285,82 @@ def apply_patch(data, offset, old_hex, new_hex, label):
     return "patched"
 
 
-def patch_library(lib, rise, decline, pwm):
+# "gates" is the original approach: gFanNum stays 4 and five checks are
+# bypassed so that Fan5 is reported and driven. Fan5 is NOT counted in fan
+# failure detection, because that loop is bounded by gFanNum.
+GATE_PATCHES = [
+    (0x0ABAC, "9a01001a", "0000a0e1", "Fan5_Status gate"),
+    (0x0AE0C, "0201001a", "0000a0e1", "Fan5 RPM gate"),
+    (0x12040, "0100000a", "010000ea", "all-fan PWM Fan5 branch"),
+    (0x12B08, "8ed0ffeb", "0000a0e1", "Fan5 LED-off call"),
+    (0x131D8, "98ceffeb", "0000a0e1", "Fan5 PWM-zero call"),
+]
+
+# "five-fan" makes the firmware run its own five-fan code path on a unit whose
+# system EEPROM says four: gFanNum is forced to 5, so Fan5 status, RPM, PWM,
+# LED and failure counting (one failed fan is flagged, two force 100 %) all
+# follow the vendor's five-fan logic. The same value can be set at runtime,
+# until the next BMC reset, with `ipmitool raw 0x3a 0x10 0x01 0x05`.
+FIVE_FAN_PATCHES = [
+    # CLS_ReadPN: ldrb r3,[sp,#0x17] -> mov r3,#5 (ignore the EEPROM byte)
+    (0x110AC, "1730dde5", "0530a0e3", "fan count: use 5, not the EEPROM byte"),
+    # CLS_ReadPN fallbacks: mov r3,#4 -> mov r3,#5
+    (0x110C8, "0430a0e3", "0530a0e3", "fan count: bad-value fallback 5"),
+    (0x1111C, "0430a0e3", "0530a0e3", "fan count: FRU-probe-failure fallback 5"),
+    # .data gFanNum, the value in force before CLS_FSCInit has run
+    (0x19804, "04", "05", "fan count: initial value 5"),
+    # The five-fan path raises the floor to 30 %; keep the four-fan 20 %.
+    (0x1317C, "1e30a003", "1430a003", "five-fan FSC_MinFanSpeed 30 -> 20"),
+    (0x13A78, "1e30a003", "1430a003", "five-fan ladder floor 30 -> 20"),
+]
+
+# GetPWMValue_Ladder discards any reading that differs from the previous one
+# by more than 3 C. After a BMC reset the previous reading is 0, so the ladder
+# sits at the floor until the inlet happens to rise by 1-3 C between two
+# cycles. bgt -> nop makes every valid reading select its band.
+LADDER_HOLD_PATCH = (0x13B14, "5c0000ca", "0000a0e1", "ladder: drop the >3 C jump hold")
+
+# Fan zone 1 (sensor 01h, CPU) uses algorithm 1, a PID whose setpoint is
+# TjMax-8, so it never acts. Algorithm 3 is the firmware's unused linear
+# curve with hysteresis; its six parameter bytes are rise head/tail C,
+# fall head/tail C, PWM at head/tail. They replace the first six bytes of
+# g_CPUPID, which the PID no longer reads.
+CPU_ZONE_ALGORITHM = (0x198F5, "01", "03", "CPU zone: PID -> linear")
+CPU_LINER_OFFSET = 0x1991C
+CPU_LINER_STOCK = "000000400000"
+
+
+def validate_cpu_liner(liner, floor):
+    rise_head, rise_tail, fall_head, fall_tail, pwm_head, pwm_tail = liner
+    errors = []
+    if not rise_head < rise_tail:
+        errors.append("rise head must be below rise tail")
+    if not fall_head < fall_tail:
+        errors.append("fall head must be below fall tail")
+    if fall_head > rise_head or fall_tail > rise_tail:
+        errors.append("fall temperatures must not exceed the rise temperatures")
+    if rise_tail > 90:
+        errors.append("rise tail above 90 C leaves no margin before throttling")
+    if pwm_head < floor or pwm_head >= pwm_tail:
+        errors.append(f"PWM at head must be within {floor}..PWM at tail")
+    if pwm_tail != 100:
+        errors.append("PWM at tail must be 100")
+    if errors:
+        raise SystemExit("invalid --cpu-liner: " + "; ".join(errors))
+
+
+def patch_library(lib, rise, decline, pwm, mode="gates", cpu_liner=None):
     data = bytearray(lib)
     results = []
-    patches = [
-        (0x0ABAC, "9a01001a", "0000a0e1", "Fan5_Status gate"),
-        (0x0AE0C, "0201001a", "0000a0e1", "Fan5 RPM gate"),
-        (0x12040, "0100000a", "010000ea", "all-fan PWM Fan5 branch"),
-        (0x12B08, "8ed0ffeb", "0000a0e1", "Fan5 LED-off call"),
-        (0x131D8, "98ceffeb", "0000a0e1", "Fan5 PWM-zero call"),
-    ]
+    if mode == "gates":
+        patches = list(GATE_PATCHES)
+    else:
+        patches = list(FIVE_FAN_PATCHES) + [LADDER_HOLD_PATCH]
+        if cpu_liner is not None:
+            patches.append(CPU_ZONE_ALGORITHM)
+            patches.append(
+                (CPU_LINER_OFFSET, CPU_LINER_STOCK, cpu_liner.hex(), "CPU zone: linear parameters")
+            )
     for offset, old, new, label in patches:
         results.append((label, apply_patch(data, offset, old, new, label)))
 
@@ -353,6 +435,20 @@ def main():
     ap.add_argument("--pwm", default="20 30 45 65 100")
     ap.add_argument("--library", default=LIB_PATH)
     ap.add_argument(
+        "--mode",
+        choices=("five-fan", "gates"),
+        default="five-fan",
+        help="five-fan: run the vendor's five-fan path (Fan5 counted in failure "
+        "detection), drop the ladder jump hold, linear CPU zone. "
+        "gates: the original five gate bypasses only",
+    )
+    ap.add_argument(
+        "--cpu-liner",
+        default="60 85 55 80 20 100",
+        help="five-fan mode: CPU zone as 'rise_head rise_tail fall_head fall_tail "
+        "pwm_head pwm_tail' (C, C, C, C, %%, %%); 'off' keeps the stock PID",
+    )
+    ap.add_argument(
         "--legacy-root-checksum",
         action="store_true",
         help="balance the root FMH through byte +0x31 as the original script did "
@@ -369,6 +465,13 @@ def main():
     decline = parse_ladder(args.decline, "--decline")
     pwm = parse_ladder(args.pwm, "--pwm")
     validate_ladder(rise, decline, pwm, floor=20)
+    cpu_liner = None
+    if args.mode == "five-fan" and args.cpu_liner != "off":
+        vals = [int(x, 0) for x in args.cpu_liner.replace(",", " ").split()]
+        if len(vals) != 6 or any(v < 0 or v > 255 for v in vals):
+            raise SystemExit("--cpu-liner needs six byte values or 'off'")
+        validate_cpu_liner(vals, floor=20)
+        cpu_liner = bytes(vals)
 
     if args.output.resolve() == args.input_ima.resolve():
         raise SystemExit("output must not be the input file")
@@ -392,7 +495,7 @@ def main():
         raise SystemExit(f"not found in cramfs: {args.library}")
 
     old_lib = fs.read_file(node)
-    new_lib, patch_results = patch_library(old_lib, rise, decline, pwm)
+    new_lib, patch_results = patch_library(old_lib, rise, decline, pwm, args.mode, cpu_liner)
     old_span, new_span, zlevel = fs.replace_file_same_size(node, new_lib)
     old_cramfs_crc, new_cramfs_crc = fs.update_crc()
     root_balance = FMH_LEGACY_ROOT_BALANCE if args.legacy_root_checksum else FMH_HEADER_CHECKSUM
