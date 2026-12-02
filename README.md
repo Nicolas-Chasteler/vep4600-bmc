@@ -1,41 +1,65 @@
-# Dell VEP4600 BMC Fan5 patch
+# Dell VEP4600 / Edge 3400 BMC fan patch
 
-Patch helper and notes for Dell EMC VEP4600 and Dell Edge 3400 BMC firmware `2.30`.
+Offline patch tool and notes for Dell EMC VEP4600 and Dell Edge 3400 BMC firmware `2.30`
+(AMI MegaRAC on AST2500).
 
-The script patches a Dell BMC `.ima` image offline. It enables Fan5 reporting and control paths in `libipmipdk.so.2.26.0`, adjusts the fan-control ladder, and updates the image checksums needed by AMI YAFU.
-
-## Scope
-
-This was tested against Dell BMC firmware `2.30` for AST2500-based VEP4600 and Edge 3400 systems.
-
-The script is layout-specific. It validates known original or already-patched bytes before modifying each code site. If the image layout or `libipmipdk.so` code differs, it exits instead of patching unknown bytes.
-
-The repository does not include Dell firmware images. Download the original firmware from Dell, extract `VEP4600-BMC-v2.30.ima`, and run the patch locally.
+Fork of [ndenev/vep4600-bmc](https://github.com/ndenev/vep4600-bmc). The script patches
+Dell's `VEP4600-BMC-v2.30.ima`: it changes a few bytes in `libipmipdk.so.2.26.0` (fan count,
+fan curve, CPU fan zone) and updates the checksums AMI YAFU checks. It does not flash anything.
 
 ## Legal and safety notes
 
 This project is unofficial and is not affiliated with, endorsed by, or supported by Dell.
 
-The repository includes original tooling and factual notes only. It does not include Dell firmware images, extracted firmware files, Dell binaries, Dell source code, YAFU binaries, or decompiled code.
+The repository includes original tooling and factual notes only. It does not include Dell
+firmware images, extracted firmware files, Dell binaries, Dell source code, YAFU binaries, or
+decompiled code.
 
-Use this only on hardware that you own or are authorized to service. Firmware modification can void support agreements, violate license terms, damage hardware, or leave a BMC unbootable. Keep a tested recovery path.
+Use this only on hardware that you own or are authorized to service. Firmware modification can
+void support agreements, violate license terms, damage hardware, or leave a BMC unbootable.
+Keep a tested recovery path: flash the standby image slot and keep a stock image in the other.
 
-## Patch behavior
+## How the stock fan control works
 
-The stock firmware reads a one-byte fan-count profile from system EEPROM and stores it in `gFanNum`. On a four-fan platform, the stock policy hides or disables several Fan5 paths.
+Findings from reading the 2.30 fan library; see the comments in the script for addresses.
 
-The patch keeps the detected platform fan count unchanged. It only changes the selected Fan5 gates and side effects:
+- The fan PWM is the highest of: a floor (20 % on four-fan units, 30 % on five-fan units), an
+  inlet "ladder" on BMC sensor `08h` (`Inlet3_Temp` on an Edge 3400), and a CPU zone on sensor
+  `01h`.
+- The CPU zone is a PID whose setpoint is TjMax−8, so in practice it never acts.
+- The ladder ignores any reading that differs from the previous one by more than 3 °C. After a
+  BMC reset the previous reading is 0, so the fans sit at the floor until the inlet rises by
+  1–3 °C between two control cycles.
+- The fan count (`gFanNum`) comes from one byte of the system EEPROM. On a four-fan unit the
+  firmware does not drive, report or count a fifth fan even if one is fitted.
+- Two failed or absent fans, counted over fans `1..gFanNum`, force 100 %. One does not.
+- The fan count can be changed until the next BMC reset with an OEM IPMI command:
+  `ipmitool raw 0x3a 0x10 0x00` reads it and `ipmitool raw 0x3a 0x10 0x01 0x05` sets it to 5.
+  The value is not validated: send only 4 or 5.
 
-- Fan5 status can report present when tach and presence are valid.
-- Fan5 RPM can report through IPMI.
-- all-fan PWM writes include Fan5.
-- four-fan initialization no longer sets Fan5 PWM to zero.
-- four-fan LED policy no longer forces logical Fan5 LED off.
-- fan failure and thermal emergency full-speed paths remain intact.
+## Modes
+
+`--mode five-fan` (default) makes the firmware run its own five-fan path on a unit whose EEPROM
+says four:
+
+- `gFanNum` is forced to 5: Fan5 is driven, reported, gets its LED and is counted in failure
+  detection. If Fan5 is later removed it counts as one failed fan.
+- The floor stays at 20 % instead of the five-fan 30 %.
+- The ladder's 3 °C jump hold is removed, so every valid reading selects its band.
+- The CPU zone is switched to the firmware's unused linear algorithm, set with `--cpu-liner`
+  (`'off'` keeps the stock PID).
+
+`--mode gates` is the upstream approach: the fan count stays 4 and five checks are bypassed so
+that Fan5 is reported and driven. Fan5 is not counted in failure detection in this mode.
+
+Both modes write the ladder given by `--rise`, `--decline` and `--pwm`.
+
+Status: five-fan operation was verified on an Edge 3400 running stock 2.30 with the runtime IPMI
+command above. `--mode gates` reproduces the upstream image (see below).
 
 ## Fan curve
 
-Default stock ladder:
+Stock ladder:
 
 ```text
 Rise:    27 32 36 40 255
@@ -43,7 +67,7 @@ Decline: 24 27 32 36 255
 PWM:     20 50 65 80 100
 ```
 
-Default patched ladder:
+Default ladder of this tool (upstream's):
 
 ```text
 Rise:    30 35 40 46 255
@@ -51,48 +75,70 @@ Decline: 27 32 37 43 255
 PWM:     20 30 45 65 100
 ```
 
-You can provide a custom ladder with `--rise`, `--decline`, and `--pwm`. Keep the final `100` PWM endpoint unless you have validated thermal behavior under load.
+On a rising reading the band is the first `i` with `rise[i] > T`; on a falling one the first
+`i` with `decline[i] >= T`. The script rejects ladders that are not strictly increasing, lack
+the `255` terminator, do not start at the 20 % floor, do not end at 100 %, or do not reach
+100 % by 46 °C.
+
+`--cpu-liner 'rise_head rise_tail fall_head fall_tail pwm_head pwm_tail'` (default
+`60 85 55 80 20 100`): the CPU zone asks for `pwm_head` at `rise_head` °C rising linearly to
+`pwm_tail` at `rise_tail` °C, and comes back down along the fall temperatures.
+
+Lower fan speeds reduce the cooling of parts that are not in the control loop (PCH, NICs, power
+supplies). Check their temperatures under load before settling on a curve.
 
 ## Patch the image
 
-```sh
-python3 patch-vep4600-bmc-fan5.py \
-  VEP4600-BMC-v2.30.ima \
-  -o /tmp/VEP4600-BMC-v2.30.fan5-curve30-yafucrc.ima
-```
+The script uses only the Python standard library. It needs a Python linked against classic zlib
+to reproduce the hashes below; with zlib-ng the compressed library can differ or not fit.
 
-Known output hash for the default patch:
-
-```text
-b9138fa9af014db048ed15abdc5f97009c3790253f659425b03bcb9e889d0cc8
-```
-
-Custom ladder example:
+Download Dell's Unified Firmware Updater for the VEP4600 (v4.3, `vep4600_ufw_4.3.zip`, SHA-256
+`437944884ad859e40c9994374ce3687cc507378981627094f428899e3a4be17c`) and extract
+`VEP4600-BMC-v2.30.ima` (SHA-256
+`12ee276625d343299d114ea835c766a0417d97ca4abcaecdc60f4a21f293c333`). The script refuses any
+other input unless `--allow-unknown-input` is given.
 
 ```sh
-python3 patch-vep4600-bmc-fan5.py \
-  VEP4600-BMC-v2.30.ima \
-  -o /tmp/VEP4600-BMC-v2.30.fan5-custom.ima \
-  --rise '31 36 41 47 255' \
-  --decline '28 33 38 44 255' \
-  --pwm '20 35 50 70 100'
+python3 patch-vep4600-bmc-fan5.py VEP4600-BMC-v2.30.ima -o /tmp/VEP4600-BMC-v2.30.fivefan.ima \
+  --rise '26 31 34 38 255' --decline '23 28 31 35 255' --pwm '20 35 50 70 100' \
+  --cpu-liner '60 85 55 80 20 100'
 ```
+
+Before writing the output the script re-reads the finished image and checks that the library is
+the patched one, that every header checksum and CRC is correct, and that nothing outside the
+library's data and the checksum fields differs from the input.
+
+To reproduce the upstream image (SHA-256
+`b9138fa9af014db048ed15abdc5f97009c3790253f659425b03bcb9e889d0cc8`):
+
+```sh
+python3 patch-vep4600-bmc-fan5.py VEP4600-BMC-v2.30.ima -o /tmp/upstream.ima \
+  --mode gates --legacy-root-checksum
+```
+
+`--legacy-root-checksum` balances the root module header through byte `+0x31`, as upstream
+does. That byte is the top of the module load address (`0x81` in the stock image); the header
+checksum is byte `+0x17`, which this tool uses by default.
 
 ## Flash the image
 
-Run Dell's `Yafuflash` from the host OS with KCS access to the BMC:
+Run Dell's `Yafuflash` (from the same firmware package) on the host. Check the current slots
+first, then flash the standby slot:
 
 ```sh
-./Yafuflash -kcs -mi /tmp/VEP4600-BMC-v2.30.fan5-curve30-yafucrc.ima
+./Yafuflash -cd -msi VEP4600-BMC-v2.30.ima
 
-./Yafuflash -non-interactive -cd -d 1 -mse 2 \
-  /tmp/VEP4600-BMC-v2.30.fan5-curve30-yafucrc.ima \
-  -pipmi
+./Yafuflash -non-interactive -cd -d 1 -mse 2 /tmp/VEP4600-BMC-v2.30.fivefan.ima -pipmi
 ```
 
-This example flashes image 2. Select boot image 2 in the BMC web interface, then reboot the BMC.
+`-mse 2` writes image 2; use `-mse 1` if image 2 is the active one. Then select the boot image
+in the BMC web interface (Maintenance, Dual Image Configuration) and reset the BMC
+(`ipmitool mc reset cold`). The host keeps running.
 
-If YAFU leaves the BMC in update mode, this reset command was used during testing:
+Dell's release notes warn that Yafuflash 4.117.7 may write the other slot than the one
+requested. Run `-msi` again after flashing and before switching the boot image.
+
+If YAFU leaves the BMC in update mode, upstream used this reset during testing:
 
 ```sh
 ipmitool raw 0x06 0x02
@@ -100,28 +146,11 @@ ipmitool raw 0x06 0x02
 
 ## Verify
 
-After booting the patched image:
-
 ```sh
-ipmitool sensor | grep Fan
-ipmitool sdr elist all | grep -i fan5
-ipmitool raw 0x3a 0xde 0x05 0x03
+ipmitool mc info
+ipmitool sdr type Fan
+ipmitool raw 0x3a 0x10 0x00
 ```
 
-Expected Fan5 SDR output includes a present Fan5 status sensor and a Fan5 RPM reading.
-
-The fan debug command should print the patched ladder:
-
-```text
-Rise:    30 35 40 46 255
-Decline: 27 32 37 43 255
-PWM:     20 30 45 65 100
-```
-
-## Notes
-
-- The script uses only the Python standard library.
-- The script does not flash the BMC.
-- The script does not require SSH, SCP, Redfish, or a BMC shell.
-- Runtime bind-mount testing used a BMC shell and TFTP, but that path is not needed for the offline image patch.
-- Flashing BMC firmware can leave a device unbootable. Keep a recovery path.
+In five-fan mode the last command returns `05`, and `Fan5` and `Fan5_Status` report like the
+other four fans.

@@ -24,6 +24,10 @@ STOCK_IMA_SHA256 = "12ee276625d343299d114ea835c766a0417d97ca4abcaecdc60f4a21f293
 # the root header through +0x31, which rewrote the top byte of the load
 # address (0x81 -> 0x56 for the default patch) and left +0x17 alone.
 FMH_HEADER_CHECKSUM = 0x17
+
+# The inlet sensor's own upper non-critical threshold is 59 C; a curve that is
+# not at 100 % well before that offers no protection. Stock reaches it at 40 C.
+MAX_INLET_FULL_SPEED_C = 46
 FMH_LEGACY_ROOT_BALANCE = 0x31
 
 
@@ -40,7 +44,10 @@ def p32(buf, off, val):
 
 
 def parse_ladder(text, name):
-    vals = [int(x, 0) for x in text.replace(",", " ").split()]
+    try:
+        vals = [int(x, 0) for x in text.replace(",", " ").split()]
+    except ValueError:
+        raise SystemExit(f"{name} must contain exactly 5 integers")
     if len(vals) != 5:
         raise SystemExit(f"{name} must contain exactly 5 values")
     if any(v < 0 or v > 255 for v in vals):
@@ -64,6 +71,10 @@ def validate_ladder(rise, decline, pwm, floor):
             errors.append(f"{name} must increase strictly")
     if any(decline[i] >= rise[i] for i in range(4)):
         errors.append("each --decline threshold must be below its --rise threshold")
+    if rise[3] > MAX_INLET_FULL_SPEED_C:
+        errors.append(
+            f"--rise must reach 100 % by {MAX_INLET_FULL_SPEED_C} C (fourth threshold)"
+        )
     if pwm[4] != 100:
         errors.append("--pwm must end in 100")
     if any(pwm[i] > pwm[i + 1] for i in range(4)):
@@ -141,14 +152,23 @@ class Cramfs:
         ends = list(struct.unpack_from("<" + "I" * blocks, self.buf, table))
         out = bytearray()
         start = table + blocks * 4
+        remaining = node["size"]
         for end in ends:
-            out.extend(zlib.decompress(self.buf[start:end]))
+            if not start < end <= self.size:
+                raise SystemExit("cramfs block pointer out of range")
+            d = zlib.decompressobj()
+            block = d.decompress(self.buf[start:end])
+            want = min(4096, remaining)
+            if not d.eof or d.unused_data or len(block) != want:
+                raise SystemExit("cramfs block does not decompress to exactly its expected size")
+            out.extend(block)
+            remaining -= want
             start = end
-        return bytes(out[: node["size"]])
+        return bytes(out)
 
     @staticmethod
     def _tuned(chunk):
-        for level in (9, 8, 7, 6):
+        for level in (9, 8, 7, 6, 5, 4, 3, 2, 1):
             for mem_level in (9, 8):
                 for strategy in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED):
                     c = zlib.compressobj(level, zlib.DEFLATED, 15, mem_level, strategy)
@@ -361,6 +381,16 @@ def patch_library(lib, rise, decline, pwm, mode="gates", cpu_liner=None):
             patches.append(
                 (CPU_LINER_OFFSET, CPU_LINER_STOCK, cpu_liner.hex(), "CPU zone: linear parameters")
             )
+    selected = {offset for offset, _, _, _ in patches}
+    every = GATE_PATCHES + FIVE_FAN_PATCHES + [LADDER_HOLD_PATCH, CPU_ZONE_ALGORITHM]
+    every.append((CPU_LINER_OFFSET, CPU_LINER_STOCK, CPU_LINER_STOCK, "CPU zone parameters"))
+    for offset, old, _, label in every:
+        stock_bytes = bytes.fromhex(old)
+        if offset not in selected and data[offset : offset + len(stock_bytes)] != stock_bytes:
+            raise SystemExit(
+                f"{label}: input already carries a patch that this mode does not apply; "
+                "start from the stock image"
+            )
     for offset, old, new, label in patches:
         results.append((label, apply_patch(data, offset, old, new, label)))
 
@@ -403,6 +433,18 @@ def verify_output(stock, image, headers, root_h, lib_path, new_lib, root_balance
     new_fs.buf[0x20:0x24] = bytes(4)
     if struct.pack("<I", zlib.crc32(new_fs.buf[: new_fs.size]) & 0xFFFFFFFF) != crc_field:
         raise SystemExit("verify: cramfs CRC does not match")
+
+    payload = root_h["payload"]
+    root_crc = zlib.crc32(image[payload : payload + new_fs.size]) & 0xFFFFFFFF
+    if u32(image, root_h["off"] + 0x32) != root_crc:
+        raise SystemExit("verify: root FMH CRC does not match its payload")
+    for h in headers:
+        if h["type"] != 2:
+            continue
+        skip = set(range(h["off"] + 0x32, h["off"] + 0x36)) | {h["off"] + 0x17}
+        crc = zlib.crc32(bytes(b for i, b in enumerate(image) if i not in skip)) & 0xFFFFFFFF
+        if u32(image, h["off"] + 0x32) != crc:
+            raise SystemExit("verify: image CRC does not match")
 
     # Everything outside the library's data extent and the checksum fields
     # must be byte-identical to the input.
@@ -467,13 +509,18 @@ def main():
     validate_ladder(rise, decline, pwm, floor=20)
     cpu_liner = None
     if args.mode == "five-fan" and args.cpu_liner != "off":
-        vals = [int(x, 0) for x in args.cpu_liner.replace(",", " ").split()]
+        try:
+            vals = [int(x, 0) for x in args.cpu_liner.replace(",", " ").split()]
+        except ValueError:
+            vals = []
         if len(vals) != 6 or any(v < 0 or v > 255 for v in vals):
             raise SystemExit("--cpu-liner needs six byte values or 'off'")
         validate_cpu_liner(vals, floor=20)
         cpu_liner = bytes(vals)
 
-    if args.output.resolve() == args.input_ima.resolve():
+    if args.output.resolve() == args.input_ima.resolve() or (
+        args.output.exists() and args.output.samefile(args.input_ima)
+    ):
         raise SystemExit("output must not be the input file")
     stock = args.input_ima.read_bytes()
     in_sha = hashlib.sha256(stock).hexdigest()
